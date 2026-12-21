@@ -1,0 +1,420 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+set "ENVPATH=%LOCALAPPDATA%\DucVuaLabs\VideoEditor-v01"
+set "PYEXE=%ENVPATH%\Scripts\python.exe"
+if exist "%PYEXE%" goto deps
+where py >nul 2>nul
+if errorlevel 1 (
+    python -m venv "%ENVPATH%" || goto fail
+) else (
+    py -3 -m venv "%ENVPATH%" || goto fail
+)
+:deps
+"%PYEXE%" -c "import imageio_ffmpeg, silero_vad_lite" >nul 2>nul
+if not errorlevel 1 goto run
+echo Lan dau se tai FFmpeg va mo hinh AI. Can ket noi Internet.
+"%PYEXE%" -m pip install --only-binary=:all: -r requirements.txt || goto fail
+:run
+"%PYEXE%" -X utf8 app.py || goto fail
+exit /b 0
+:fail
+echo Kiem tra Python 3.12 64-bit, ket noi mang va thong bao o tren.
+pause
+exit /b 1
+
+"""Offline, speech-aware editor for short, single-track recordings."""
+import argparse
+import subprocess
+import tempfile
+from pathlib import Path
+
+import imageio_ffmpeg
+from silero_vad_lite import SileroVAD
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+BASE = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-n"]
+SHAPES = {"source": None, "vertical": (720, 1280), "square": (1080, 1080)}
+
+
+def run(*args):
+    proc = subprocess.run([*BASE, *args], stderr=subprocess.PIPE)
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace")[-1200:])
+
+
+def intervals(scores, step=0.032, threshold=0.5):
+    """Keep speech clusters, then add context. Times are in seconds."""
+    groups = []
+    for n, score in enumerate(scores):
+        if score < threshold:
+            continue
+        start = n * step
+        if not groups or start - groups[-1][1] > 0.80:
+            groups.append([start, start + step, 1])
+        else:
+            groups[-1][1] = start + step
+            groups[-1][2] += 1
+    return [(max(0, a - 0.24), b + 0.32) for a, b, count in groups if count >= 3]
+
+
+def detect(video):
+    vad = SileroVAD(16000)
+    frame = vad.window_size_samples * 4
+    cmd = [*BASE, "-i", video, "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+           "-af", "aresample=async=1:first_pts=0", "-f", "f32le", "pipe:1"]
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=log
+    ) as proc:
+        try:
+            def scores():
+                while chunk := proc.stdout.read(frame):
+                    yield vad.process(chunk.ljust(frame, b"\0"))
+            parts = intervals(scores(), vad.window_size_samples / 16000)
+        finally:
+            proc.stdout.close()
+        if proc.wait():
+            log.seek(0)
+            raise ValueError("Không đọc được âm thanh. Hãy thử tắt cắt bằng AI.\n"
+                             + log.read().decode("utf-8", "replace")[-400:])
+    if not parts:
+        raise ValueError("Không phát hiện lời nói. Hãy tắt cắt bằng AI để giữ toàn bộ clip.")
+    return parts
+
+
+def resize(shape):
+    size = SHAPES[shape]
+    if not size:
+        return "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    w, h = size
+    return (f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:"
+            f"reset_sar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black")
+
+
+def export(source, target, *, auto=True, shape="source", mute=False, music=None, report=print):
+    source, target = Path(source).resolve(), Path(target).absolute()
+    music = Path(music).resolve() if music else None
+    if not source.is_file() or (music and not music.is_file()):
+        raise ValueError("Không tìm thấy video hoặc nhạc đã chọn.")
+    if target.suffix.lower() != ".mp4":
+        raise ValueError("Chọn tên video đuôi .mp4.")
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("Tệp đích đã tồn tại. Hãy chọn tên mới.")
+    if auto:
+        report("Đang tìm lời nói trên máy…")
+        parts = detect(source)
+    else:
+        parts = [(0, None)]
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        folder = Path(temp)
+        manifest = folder / "list.txt"
+        names = []
+        for i, (start, end) in enumerate(parts, 1):
+            report(f"Đang dựng đoạn {i}/{len(parts)}…")
+            clip = folder / f"{i}.mp4"
+            video_args = ["-ss", f"{start:.6f}", "-i", source]
+            if end is not None:
+                video_args += ["-t", f"{end - start:.6f}"]
+            audio = ["-an"] if mute or music else [
+                "-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-b:a", "160k"]
+            run(*video_args, "-map", "0:V:0", "-vf", resize(shape), "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                *audio, "-map_metadata", "-1", "-map_chapters", "-1", clip)
+            names.append(f"file '{clip.name}'\n")
+        manifest.write_text("".join(names), encoding="ascii")
+        report("Đang ghép và lưu MP4…")
+        final = folder / "result.mp4"
+        mix = ["-c", "copy"]
+        if music:
+            mix = ["-stream_loop", "-1", "-i", music, "-map", "0:v:0", "-map", "1:a:0",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest"]
+        run("-f", "concat", "-safe", "1", "-i", manifest, *mix, "-movflags", "+faststart",
+            "-map_metadata", "-1", "-map_chapters", "-1", final)
+        # Exclusive creation also protects against a name collision during rendering.
+        import shutil
+        with final.open("rb") as src, target.open("xb") as dst:
+            try:
+                shutil.copyfileobj(src, dst)
+            except BaseException:
+                dst.close()
+                target.unlink(missing_ok=True)
+                raise
+    return parts
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source")
+    parser.add_argument("target")
+    parser.add_argument("--keep-all", action="store_true", help="Skip speech detection")
+    parser.add_argument("--shape", choices=SHAPES, default="source")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mute", action="store_true")
+    mode.add_argument("--music", help="Replace all original audio with a looped music file")
+    args = parser.parse_args()
+    try:
+        export(args.source, args.target, auto=not args.keep_all, shape=args.shape,
+               mute=args.mute, music=args.music)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, str(exc) + "\n")
+
+MIT License
+
+Copyright (c) 2026 DucVuaLabs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# AI Video Editor
+
+**DucVuaLabs · v0.1 · Tiếng Việt**
+
+A local video editor for spoken clips. Uses Silero VAD to find speech and FFmpeg to
+join the selected segments into an MP4. Keep the original sound, mute it, or
+replace it with music. No API key required.
+
+## Dựng video nói chuyện trên máy tính
+
+Chọn một video phỏng vấn, bài giảng hoặc vlog. Ứng dụng tìm những đoạn có
+lời nói, giữ lại một chút thời gian ở hai đầu câu và nối các đoạn thành video mới.
+Video gốc được giữ nguyên. Việc xử lý diễn ra trên máy của bạn.
+
+| Tuỳ chọn | Kết quả |
+| --- | --- |
+| Cắt bằng AI | Rút ngắn khoảng nghỉ dài và bỏ các đoạn không có lời thoại ở đầu, cuối video |
+| Giữ toàn bộ video | Bỏ dấu tích cắt bằng AI để giữ cả cảnh quay không lời |
+| Khung hình | Giữ kích thước gốc, xuất dọc 720 × 1280 hoặc vuông 1080 × 1080. Khi khác tỷ lệ, ứng dụng thêm viền đen để giữ đủ hình |
+| Âm thanh | Giữ tiếng gốc, tắt hoàn toàn hoặc thay bằng nhạc lặp |
+| Đầu ra | MP4 với video H.264 và âm thanh AAC nếu có |
+
+## Cách chạy trên Windows 64-bit
+
+1. Cài [Python 3.12 bản 64-bit](https://www.python.org/downloads/windows/). Giữ tuỳ chọn Tcl/Tk và chọn **Add python.exe to PATH** khi cài.
+2. Giải nén dự án vào một thư mục riêng. Nhấp đúp `CHAY.bat`.
+3. Lần đầu cần Internet để tải hai gói Python chứa FFmpeg và mô hình phát hiện giọng nói. Môi trường Python riêng được đặt ở `%LOCALAPPDATA%\DucVuaLabs\VideoEditor-v01`.
+4. Nhấn **Chọn video…**, chọn khung hình và âm thanh, sau đó nhấn **Xuất MP4…**. Nếu chọn thay nhạc, hãy chọn tệp nhạc trước khi đặt tên video mới.
+5. Chọn tên tệp chưa tồn tại và đợi thông báo hoàn tất. Xem lại các điểm nối trước khi đăng.
+
+Nếu máy có nhiều phiên bản Python và trình khởi động chọn nhầm bản, hãy dùng
+các lệnh bên dưới với Python 3.12. Không đưa video cá nhân hay thư mục môi
+trường Python vào kho mã nguồn.
+
+## Chạy bằng dòng lệnh
+
+Với Python 3.12 trong môi trường ảo, mở terminal ở thư mục dự án.
+
+```shell
+python -m pip install --only-binary=:all: -r requirements.txt
+python app.py
+```
+
+Có thể dùng trực tiếp bộ xử lý khi không có giao diện đồ hoạ.
+
+```shell
+python editor.py input.mp4 edit.mp4
+python editor.py input.mp4 short.mp4 --shape vertical
+python editor.py input.mp4 square.mp4 --keep-all --shape square --mute
+python editor.py input.mp4 music.mp4 --keep-all --music song.mp3
+python -m unittest -v
+```
+
+## Phạm vi và giới hạn
+
+- Phù hợp nhất với clip ngắn, một luồng hình và một luồng tiếng. Bộ xử lý dùng luồng âm thanh đầu tiên. Chưa giữ phụ đề, chương hoặc nhiều bản âm thanh.
+- [Silero VAD Lite](https://pypi.org/project/silero-vad-lite/) ước lượng khả năng có lời nói trên âm thanh mono 16 kHz. Mỗi khung dài 32 ms. Ngưỡng mặc định là 0,5. Các khung có lời nói cách nhau tối đa 0,8 giây thuộc cùng một nhóm. Mỗi nhóm cần ít nhất 3 khung đạt ngưỡng. Chương trình giữ thêm tối đa 0,24 giây trước và 0,32 giây sau nhóm.
+- Giọng nhỏ, nhạc nền lớn hoặc tiếng ồn có thể gây cắt sai. Cảnh quay không lời cũng có thể bị loại dù có nội dung quan trọng. Khi không tìm thấy lời nói, hãy bỏ chọn cắt bằng AI rồi xuất lại.
+- Nếu muốn thay nhạc cho video không lời, dùng `--keep-all --music`. Tính năng này thay toàn bộ âm thanh cũ, kể cả giọng nói. Hãy dùng nhạc bạn có quyền sử dụng.
+- [imageio-ffmpeg](https://pypi.org/project/imageio-ffmpeg/) cung cấp FFmpeg. Chương trình dựng từng đoạn vào thư mục tạm, nên video dài có nhiều điểm cắt sẽ cần thêm thời gian và dung lượng trống.
+- Trên Linux, giao diện cần Tk và một phiên làm việc đồ hoạ. Lệnh `editor.py` chạy được trên máy không có màn hình.
+
+## Đóng góp
+
+Khi báo lỗi, hãy cho biết hệ điều hành, phiên bản Python, tuỳ chọn đã dùng và cách tái hiện bằng dữ liệu mẫu. Vui lòng loại bỏ thông tin cá nhân trong đường dẫn và nhật ký. Chạy bộ kiểm thử trước khi gửi thay đổi.
+
+Mã nguồn của dự án sử dụng giấy phép MIT. Các thư viện, mô hình và chương trình phụ thuộc giữ giấy phép riêng.
+
+imageio-ffmpeg==0.8.2
+silero-vad-lite==0.4.0
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from editor import export, intervals, run
+
+
+class Editing(unittest.TestCase):
+    def test_noise(self):
+        self.assertEqual(intervals([0, 0.9, 0.7, 0]), [])
+
+    def test_padding(self):
+        start, end = intervals([1] * 5)[0]
+        self.assertEqual(start, 0)
+        self.assertAlmostEqual(end, 0.48)
+
+    def test_merge(self):
+        self.assertEqual(len(intervals([1]*4 + [0]*10 + [1]*4)), 1)
+        self.assertEqual(len(intervals([1]*4 + [0]*40 + [1]*4)), 2)
+
+    def test_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "a.mp4"
+            src.write_bytes(b"test")
+            with self.assertRaises(FileExistsError):
+                export(src, src)
+            self.assertEqual(src.read_bytes(), b"test")
+
+    def test_no_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src, out = [Path(temp) / name for name in ("mẫu.mp4", "bản dựng.mp4")]
+            run("-f", "lavfi", "-i", "color=s=160x90:r=12:d=0.6", "-an", src)
+            with self.assertRaises(ValueError):
+                export(src, out, report=lambda _: None)
+            self.assertFalse(out.exists())
+            export(src, out, auto=False, report=lambda _: None)
+            self.assertGreater(out.stat().st_size, 500)
+
+    def test_silence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src, out = Path(temp) / "s.mp4", Path(temp) / "o.mp4"
+            run("-f", "lavfi", "-i", "color=s=160x90:d=1", "-f", "lavfi",
+                "-i", "anullsrc=r=16000:cl=mono:d=1", src)
+            with self.assertRaisesRegex(ValueError, "Không phát hiện"):
+                export(src, out, report=lambda _: None)
+            self.assertFalse(out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+"""Vietnamese desktop controls. Start with python app.py."""
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from editor import export
+
+SIZES = {"Giữ khung hình gốc": "source", "Dọc 9:16  •  720 × 1280": "vertical",
+         "Vuông 1:1  •  1080 × 1080": "square"}
+SOUNDS = ("Giữ âm thanh gốc", "Tắt âm thanh", "Thay bằng nhạc")
+
+
+def main():
+    root = tk.Tk()
+    root.title("AI Video Editor  ·  DucVuaLabs")
+    root.resizable(False, False)
+    pane = ttk.Frame(root, padding=24)
+    pane.pack()
+    pane.columnconfigure(0, weight=1)
+    source = tk.StringVar()
+    cut = tk.BooleanVar(value=True)
+    size = tk.StringVar(value=next(iter(SIZES)))
+    sound = tk.StringVar(value=SOUNDS[0])
+    progress = tk.StringVar(value="Video được xử lý trên máy của bạn.")
+    events = queue.Queue()
+
+    def choose():
+        path = filedialog.askopenfilename(title="Chọn video", filetypes=[
+            ("Video", "*.mp4 *.mov *.mkv *.webm *.avi *.m4v"), ("Tất cả", "*")])
+        if path:
+            source.set(path)
+
+    def poll():
+        try:
+            while True:
+                kind, text = events.get_nowait()
+                if kind == "progress":
+                    progress.set(text)
+                    continue
+                start.configure(state="normal")
+                bar.stop()
+                if kind == "error":
+                    progress.set("Chưa xuất được video.")
+                    messagebox.showerror("Kiểm tra video", text)
+                else:
+                    progress.set("Đã lưu bản dựng.")
+                    messagebox.showinfo("Đã xuất MP4", text)
+                return
+        except queue.Empty:
+            root.after(100, poll)
+
+    def save():
+        if not Path(source.get()).is_file():
+            messagebox.showwarning("Thiếu video", "Chọn video nguồn trước.")
+            return
+        path = Path(source.get())
+        song = None
+        if sound.get() == SOUNDS[2]:
+            song = filedialog.askopenfilename(title="Chọn nhạc thay thế", filetypes=[
+                ("Âm thanh", "*.mp3 *.wav *.m4a *.aac *.ogg *.flac"), ("Tất cả", "*")])
+            if not song:
+                return
+        target = filedialog.asksaveasfilename(title="Lưu thành tệp MP4 mới",
+            initialdir=str(path.parent), initialfile=path.stem + "-edit.mp4",
+            defaultextension=".mp4", filetypes=[("Video MP4", "*.mp4")])
+        if not target:
+            return
+        options = dict(auto=cut.get(), shape=SIZES[size.get()], mute=sound.get() == SOUNDS[1],
+                       music=song, report=lambda text: events.put(("progress", text)))
+
+        def work():
+            try:
+                export(path, target, **options)
+            except Exception as exc:
+                events.put(("error", str(exc)))
+            else:
+                events.put(("done", target))
+
+        start.configure(state="disabled")
+        bar.start()
+        threading.Thread(target=work).start()
+        root.after(100, poll)
+
+    ttk.Label(pane, text="DỰNG VIDEO", font=("Segoe UI", 18, "bold")).grid(row=0, sticky="w")
+    ttk.Label(pane, text="DucVuaLabs    /    0.1").grid(row=0, column=1, sticky="e")
+    ttk.Entry(pane, textvariable=source, width=48).grid(row=1, sticky="ew", pady=18)
+    ttk.Button(pane, text="Chọn video…", command=choose).grid(row=1, column=1, padx=(12, 0))
+    ttk.Checkbutton(pane, text="AI • Giữ đoạn có lời nói, bỏ khoảng nghỉ dài",
+                    variable=cut).grid(row=2, columnspan=2, sticky="w")
+    ttk.Label(pane, text="Bỏ dấu tích nếu muốn giữ toàn bộ video.").grid(
+        row=3, columnspan=2, sticky="w", pady=(4, 18))
+    for row, label, var, values in [(4, "Khung hình", size, tuple(SIZES)),
+                                     (5, "Âm thanh", sound, SOUNDS)]:
+        ttk.Label(pane, text=label).grid(row=row, sticky="w", pady=6)
+        ttk.Combobox(pane, values=values, textvariable=var, state="readonly",
+                     width=30).grid(row=row, columnspan=2, sticky="e")
+    start = ttk.Button(pane, text="Xuất MP4…", command=save)
+    start.grid(row=6, columnspan=2, sticky="ew", ipady=6, pady=(20, 10))
+    bar = ttk.Progressbar(pane, mode="indeterminate")
+    bar.grid(row=7, columnspan=2, sticky="ew")
+    ttk.Label(pane, textvariable=progress).grid(row=8, columnspan=2, sticky="w", pady=(8, 0))
+
+    def close():
+        if start.instate(["disabled"]):
+            messagebox.showinfo("Đang dựng", "Hãy đợi xuất video xong trước khi đóng.")
+        else:
+            root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
